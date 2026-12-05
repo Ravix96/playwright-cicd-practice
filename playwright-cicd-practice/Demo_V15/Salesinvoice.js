@@ -3,6 +3,16 @@
 // Run:   node create-quotation.js
 
 const { chromium } = require('playwright');
+const { randomInt } = require('node:crypto');
+
+function getTomorrowERPDate() {
+  const date = new Date();
+  date.setDate(date.getDate() + 1);
+
+  const day = String(date.getDate()).padStart(2, '0');
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  return `${day}-${month}-${date.getFullYear()}`;
+}
 
 const CONFIG = {
   baseUrl: 'https://erp15demo.tridotstech.com',
@@ -21,7 +31,7 @@ const CONFIG = {
     submitAfterSave: true,
   },
   salesOrder: {
-    deliveryDate: '30-11-2026',
+    deliveryDate: getTomorrowERPDate(),
     sourceWarehouse: 'Stores - T-MF',
     existingName: process.env.ERP_SALES_ORDER || '',
   },
@@ -54,47 +64,95 @@ async function fillItemRow(page, form, rowIdx, item) {
     await row.waitFor({ state: 'visible' });
   }
 
+  const rowName = await row.getAttribute('data-name');
+  if (!rowName) {
+    throw new Error(`Could not identify the quotation item row for ${item.itemCode}.`);
+  }
+  const itemRow = itemsTable.locator(`.grid-row[data-name="${rowName}"]`);
+
   // 1. Item Code
-  await row.locator('.col[data-fieldname="item_code"]').first().click();
-  const itemInput = row.locator('.col[data-fieldname="item_code"] input');
+  await itemRow.locator('.col[data-fieldname="item_code"]').first().click();
+  const itemInput = itemRow.locator('.col[data-fieldname="item_code"] input');
   await itemInput.waitFor({ state: 'visible' });
   await itemInput.fill('');
   await itemInput.pressSequentially(item.itemCode, { delay: 50 });
 
-  const itemOption = page
-    .locator('[role="listbox"]:visible [role="option"]')
+  const itemOption = itemRow
+    .locator('.awesomplete [role="option"]:visible')
     .filter({ hasText: item.itemCode })
     .first();
   await itemOption.waitFor({ state: 'visible', timeout: 10000 });
   await itemOption.click();
-  await page.waitForLoadState('networkidle');
+  await page.waitForFunction(
+    ({ name, itemCode }) => {
+      const itemRow = window.frappe?.model?.get_doc('Quotation Item', name);
+      return (
+        itemRow?.item_code === itemCode &&
+        Boolean(itemRow?.item_name?.trim() && itemRow?.uom?.trim())
+      );
+    },
+    { name: rowName, itemCode: item.itemCode },
+    { timeout: 10000 }
+  );
 
   // 2. Quantity
-  await row.locator('.col[data-fieldname="qty"]').first().click();
-  const qtyInput = row.locator('.col[data-fieldname="qty"] input');
+  await itemRow.locator('.col[data-fieldname="qty"]').first().click();
+  const qtyInput = itemRow.locator('.col[data-fieldname="qty"] input');
   await qtyInput.waitFor({ state: 'visible' });
   await qtyInput.fill(String(item.qty));
-  await qtyInput.press('Tab');
+  await qtyInput.blur();
 
   // 3. Rate (INR)
   if (item.rate !== null && item.rate !== undefined) {
-    await row.locator('.col[data-fieldname="rate"]').first().click();
-    const rateInput = row.locator('.col[data-fieldname="rate"] input');
+    await itemRow.locator('.col[data-fieldname="rate"]').first().click();
+    const rateInput = itemRow.locator('.col[data-fieldname="rate"] input');
     await rateInput.waitFor({ state: 'visible' });
     await rateInput.fill(String(item.rate));
-    await rateInput.press('Tab');
+    await rateInput.blur();
   }
 
-  const nextRowItemInput = itemsTable
-    .locator(`.grid-row[data-idx="${rowIdx + 1}"] .col[data-fieldname="item_code"] input:visible`)
-    .first();
-  if ((await nextRowItemInput.count()) > 0) {
-    const searchText = (await nextRowItemInput.inputValue()).trim();
-    if (searchText.toLowerCase() === item.itemCode.trim().toLowerCase()) {
-      await nextRowItemInput.fill('');
-      await nextRowItemInput.press('Tab');
-    }
+  return rowName;
+}
+
+async function keepConfiguredItemRows(page, configuredRowNames) {
+  while (true) {
+    const extraRowName = await page.evaluate((rowNames) => {
+      const rows = window.cur_frm?.doc?.items || [];
+      return rows.find((row) => !rowNames.includes(row.name))?.name || null;
+    }, configuredRowNames);
+    if (!extraRowName) break;
+
+    await page.evaluate((name) => {
+      const gridRow = window.cur_frm.get_field('items').grid.grid_rows_by_docname[name];
+      if (!gridRow || typeof gridRow.remove !== 'function') {
+        throw new Error(`Could not remove unexpected quotation item row ${name}.`);
+      }
+      gridRow.remove();
+    }, extraRowName);
+
+    await page.waitForFunction(
+      (name) => !(window.cur_frm?.doc?.items || []).some((row) => row.name === name),
+      extraRowName,
+      { timeout: 10000 }
+    );
   }
+
+  await page.waitForFunction(
+    (rowNames) => {
+      const rows = window.cur_frm?.doc?.items || [];
+      return (
+        rows.length === rowNames.length &&
+        rows.every(
+          (row) =>
+            rowNames.includes(row.name) &&
+            row.item_name?.trim() &&
+            row.uom?.trim()
+        )
+      );
+    },
+    configuredRowNames,
+    { timeout: 10000 }
+  );
 }
 
 async function createFromDocument(page, form, label, urlPattern) {
@@ -152,6 +210,15 @@ async function createCashPaymentEntry(page, invoiceForm) {
       `Mode of Payment was not set to Cash; current input value: ${JSON.stringify(selectedModeOfPayment)}`
     );
   }
+
+  const chequeNumber = String(randomInt(1000000000, 10000000000));
+  const referenceInput = paymentEntryForm.locator(
+    '.frappe-control[data-fieldname="cheque_no"] input, .frappe-control[data-fieldname="reference_no"] input'
+  );
+  const visibleReferenceInput = referenceInput.filter({ visible: true }).first();
+  await visibleReferenceInput.waitFor({ state: 'visible', timeout: 10000 });
+  await visibleReferenceInput.fill(chequeNumber);
+  console.log('Payment cheque/reference number:', chequeNumber);
 
   await saveAndSubmit(
     page,
@@ -278,9 +345,13 @@ async function createCashPaymentEntry(page, invoiceForm) {
       await page.waitForLoadState('networkidle');
 
       // 4. Fill Items table
+      const configuredItemRowNames = [];
       for (let i = 0; i < CONFIG.quotation.items.length; i++) {
-        await fillItemRow(page, form, i + 1, CONFIG.quotation.items[i]);
+        configuredItemRowNames.push(
+          await fillItemRow(page, form, i + 1, CONFIG.quotation.items[i])
+        );
       }
+      await keepConfiguredItemRows(page, configuredItemRowNames);
 
       // 5. Click Save
       const saveBtn = form.locator('button.primary-action', { hasText: 'Save' });
