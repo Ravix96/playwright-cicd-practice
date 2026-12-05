@@ -32,7 +32,11 @@ jobs:
         ERPNEXT_URL: ${{ secrets.ERPNEXT_URL }}
         ERPNEXT_USER: ${{ secrets.ERPNEXT_USER }}
         ERPNEXT_PASSWORD: ${{ secrets.ERPNEXT_PASSWORD }}
-        
+
+    - name: Run Salesinvoice Playwright test
+      if: always()
+      run: npx playwright test playwright-cicd-practice/Demo_V15/Salesinvoice.spec.js
+
     - name: Upload Test Report
       if: always()
       uses: actions/upload-artifact@v4
